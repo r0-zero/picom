@@ -950,7 +950,6 @@ paint_preprocess(session_t *ps, bool *fade_running, bool *animation_running) {
 			add_damage_from_win(ps, w);
 		}
 
-
 		// A window in a transition state must be checked even when its
 		// opacity is already at the target: a window that a tag switch faded
 		// out is at 0 when it gets destroyed, and would never finish
