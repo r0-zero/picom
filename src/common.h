@@ -145,6 +145,10 @@ typedef struct session {
 	ev_timer fade_timer;
 	/// Timer for animations
 	ev_timer animation_timer;
+	/// Fires when a queued render has waited too long for a vblank event
+	ev_timer render_watchdog;
+	/// How many times in a row the render watchdog had to fire
+	unsigned int render_watchdog_hits;
 	/// Use an ev_idle callback for drawing
 	/// So we only start drawing when events are processed
 	ev_idle draw_idle;

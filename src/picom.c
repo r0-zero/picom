@@ -185,8 +185,11 @@ enum vblank_callback_action
 collect_vblank_interval_statistics(struct vblank_event *e, void *ud) {
 	auto ps = (session_t *)ud;
 	double vblank_interval = NAN;
-	assert(ps->frame_pacing);
 	assert(ps->vblank_scheduler);
+	if (!ps->frame_pacing) {
+		// Turned off by the render watchdog
+		return VBLANK_CALLBACK_DONE;
+	}
 
 	if (!ps->o.debug_options.smart_frame_pacing) {
 		// We don't need to collect statistics if we are not doing smart frame
@@ -249,9 +252,11 @@ void schedule_render(session_t *ps, bool triggered_by_vblank);
 /// Check if previously queued render has finished, and reschedule render if it has.
 enum vblank_callback_action reschedule_render_at_vblank(struct vblank_event *e, void *ud) {
 	auto ps = (session_t *)ud;
-	assert(ps->frame_pacing);
-	assert(ps->render_queued);
 	assert(ps->vblank_scheduler);
+	if (!ps->frame_pacing || !ps->render_queued) {
+		// The render watchdog has already started this render without us
+		return VBLANK_CALLBACK_DONE;
+	}
 
 	log_verbose("Rescheduling render at vblank, msc: %" PRIu64, e->msc);
 
@@ -262,8 +267,41 @@ enum vblank_callback_action reschedule_render_at_vblank(struct vblank_event *e, 
 		return VBLANK_CALLBACK_AGAIN;
 	}
 
+	// A vblank came, so the scheduler is working
+	ev_timer_stop(ps->loop, &ps->render_watchdog);
+	ps->render_watchdog_hits = 0;
 	schedule_render(ps, false);
 	return VBLANK_CALLBACK_DONE;
+}
+
+/// How long a queued render may wait for a vblank event before we give up
+/// waiting. Several frames even at 30 Hz.
+#define RENDER_WATCHDOG_TIMEOUT 0.25
+/// After this many timeouts in a row, stop waiting for vblank events at all
+#define RENDER_WATCHDOG_MAX_HITS 3
+
+/// The vblank scheduler or the GPU has not let a queued render start for
+/// RENDER_WATCHDOG_TIMEOUT. Without this, a vblank event that never comes (seen
+/// with the NVIDIA driver) leaves the whole screen frozen until picom restarts.
+static void render_watchdog_callback(EV_P attr_unused, ev_timer *w, int revents attr_unused) {
+	session_t *ps = session_ptr(w, render_watchdog);
+	if (!ps->render_queued || !ps->backend_busy) {
+		return;
+	}
+	ps->render_watchdog_hits++;
+	if (ps->render_watchdog_hits >= RENDER_WATCHDOG_MAX_HITS && ps->frame_pacing) {
+		log_error("No vblank event for a queued render %u times in a row, "
+		          "turning frame pacing off. Set no-frame-pacing = true to "
+		          "keep it off.",
+		          ps->render_watchdog_hits);
+		ps->frame_pacing = false;
+	} else {
+		log_warn("No vblank event for a queued render in %.0f ms, rendering "
+		         "without waiting",
+		         RENDER_WATCHDOG_TIMEOUT * 1000);
+	}
+	ps->backend_busy = false;
+	schedule_render(ps, false);
 }
 
 /// How many seconds into the future should we start rendering the next frame.
@@ -335,6 +373,10 @@ void schedule_render(session_t *ps, bool triggered_by_vblank attr_unused) {
 		                               reschedule_render_at_vblank, ps)) {
 			// TODO(yshui): handle error here
 			abort();
+		}
+		if (!ev_is_active(&ps->render_watchdog)) {
+			ev_timer_set(&ps->render_watchdog, RENDER_WATCHDOG_TIMEOUT, 0);
+			ev_timer_start(ps->loop, &ps->render_watchdog);
 		}
 		return;
 	}
@@ -1665,12 +1707,15 @@ static void handle_queued_x_events(EV_P attr_unused, ev_prepare *w, int revents 
 	// This means if functions called ev_handle need to send some events,
 	// they need to carefully make sure those events are flushed, one way or
 	// another.
-	XFlush(ps->c.dpy);
-	xcb_flush(ps->c.c);
-
+	// The vblank scheduler may send a request here (e.g. to replace an invalid
+	// PresentCompleteNotify), so let it run before the flush; otherwise the
+	// request can sit in the out buffer and we stop rendering.
 	if (ps->vblank_scheduler) {
 		vblank_handle_x_events(ps->vblank_scheduler);
 	}
+
+	XFlush(ps->c.dpy);
+	xcb_flush(ps->c.c);
 
 	xcb_generic_event_t *ev;
 	while ((ev = xcb_poll_for_queued_event(ps->c.c))) {
@@ -2531,6 +2576,7 @@ static session_t *session_init(int argc, char **argv, Display *dpy,
 
 	ev_init(&ps->fade_timer, fade_timer_callback);
 	ev_init(&ps->animation_timer, animation_timer_callback);
+	ev_init(&ps->render_watchdog, render_watchdog_callback);
 
 
 	// Set up SIGUSR1 signal handler to reset program
@@ -2838,6 +2884,7 @@ static void session_destroy(session_t *ps) {
 	ev_timer_stop(ps->loop, &ps->unredir_timer);
 	ev_timer_stop(ps->loop, &ps->fade_timer);
 	ev_timer_stop(ps->loop, &ps->animation_timer);
+	ev_timer_stop(ps->loop, &ps->render_watchdog);
 	ev_timer_stop(ps->loop, &ps->draw_timer);
 	ev_prepare_stop(ps->loop, &ps->event_check);
 	ev_signal_stop(ps->loop, &ps->usr1_signal);
