@@ -334,12 +334,15 @@ sgi_video_sync_scheduler_callback(EV_P attr_unused, ev_async *w, int attr_unused
 		// cycle, or when the monitor turns off.
 		// Fake a vblank event in this case. See comments on `vblank_inserted`
 		// for more details.
-		enum log_level level =
-		    sched->vblank_inserted == 0 ? LOG_LEVEL_WARN : LOG_LEVEL_DEBUG;
-		LOG_(level,
-		     "Duplicate vblank event found with msc %d. Possible NVIDIA bug? "
-		     "Number of duplicates so far: %d",
-		     msc, sched->vblank_inserted);
+		if (sched->vblank_inserted == 0) {
+			log_warn("Duplicate vblank event found with msc %d. Possible "
+			         "NVIDIA bug? Number of duplicates so far: %d",
+			         msc, sched->vblank_inserted);
+		} else {
+			log_debug("Duplicate vblank event found with msc %d. Possible "
+			          "NVIDIA bug? Number of duplicates so far: %d",
+			          msc, sched->vblank_inserted);
+		}
 		sched->last_msc++;
 		sched->vblank_inserted++;
 
