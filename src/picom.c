@@ -489,6 +489,12 @@ static bool run_fade(session_t *ps, struct managed_win **_w, long long steps) {
 	}
 
 	if (!win_should_fade(ps, w)) {
+		if (w->animation_kind == WIN_ANIM_CLOSE && win_is_animating(w)) {
+			// Without fading, keep a closing window visible until its
+			// close animation is over
+			log_trace("|- waiting for the close animation");
+			return true;
+		}
 		log_trace("|- in transition but doesn't need fading");
 		w->opacity = w->opacity_target;
 	}
@@ -915,10 +921,17 @@ paint_preprocess(session_t *ps, bool *fade_running, bool *animation_running) {
 	}
 	ps->fade_time += steps * ps->o.fade_delta;
 
-	if (ps->o.animations && !ps->animation_time)
-		ps->animation_time = now;
-
-	double delta_secs = (double)(now - ps->animation_time) / 1000;
+	// Time since the last animation step. Microseconds, not get_time_ms(): on a
+	// high refresh rate monitor a frame is only a few milliseconds, and
+	// rounding those makes the motion uneven.
+	struct timespec now_ts;
+	clock_gettime(CLOCK_MONOTONIC, &now_ts);
+	double now_s = (double)now_ts.tv_sec + (double)now_ts.tv_nsec / 1e9;
+	if (ps->animation_time <= 0) {
+		ps->animation_time = now_s;
+	}
+	double delta_secs = now_s - ps->animation_time;
+	ps->animation_time = now_s;
 
 	// First, let's process fading
 	win_stack_foreach_managed_safe(w, &ps->window_stack) {
@@ -928,171 +941,7 @@ paint_preprocess(session_t *ps, bool *fade_running, bool *animation_running) {
 
 		// IMPORTANT: These window animation steps must happen before any other
 		// [pre]processing. This is because it changes the window's geometry.
-		if (ps->o.animations &&
-			!isnan(w->animation_progress) && w->animation_progress != 1.0 &&
-			ps->o.wintype_option[w->window_type].animation != 0 &&
-			win_is_mapped_in_x(w))
-		{
-			double neg_displacement_x =
-				w->animation_dest_center_x - w->animation_center_x;
-			double neg_displacement_y =
-				w->animation_dest_center_y - w->animation_center_y;
-			double neg_displacement_w = w->animation_dest_w - w->animation_w;
-			double neg_displacement_h = w->animation_dest_h - w->animation_h;
-			double animation_stiffness = ps->o.animation_stiffness;
-			if (!(w->animation_is_tag & ANIM_IN_TAG)) {
-				if (w->animation_is_tag & ANIM_SLOW)
-				    animation_stiffness = ps->o.animation_stiffness_tag_change;
-				else if (w->animation_is_tag & ANIM_FAST)
-				    animation_stiffness = ps->o.animation_stiffness_tag_change * 1.5;
-			}
-			if (w->state == WSTATE_FADING && !(w->animation_is_tag & ANIM_FADE))
-				w->opacity_target = win_calc_opacity_target(ps, w);
-			double acceleration_x =
-				(animation_stiffness * neg_displacement_x -
-					ps->o.animation_dampening * w->animation_velocity_x) /
-				ps->o.animation_window_mass;
-			double acceleration_y =
-				(animation_stiffness * neg_displacement_y -
-					ps->o.animation_dampening * w->animation_velocity_y) /
-				ps->o.animation_window_mass;
-			double acceleration_w =
-				(animation_stiffness * neg_displacement_w -
-					ps->o.animation_dampening * w->animation_velocity_w) /
-				ps->o.animation_window_mass;
-			double acceleration_h =
-				(animation_stiffness * neg_displacement_h -
-					ps->o.animation_dampening * w->animation_velocity_h) /
-				ps->o.animation_window_mass;
-			w->animation_velocity_x += acceleration_x * delta_secs;
-			w->animation_velocity_y += acceleration_y * delta_secs;
-			w->animation_velocity_w += acceleration_w * delta_secs;
-			w->animation_velocity_h += acceleration_h * delta_secs;
-
-			// Animate window geometry
-			double new_animation_x =
-				w->animation_center_x + w->animation_velocity_x * delta_secs;
-			double new_animation_y =
-				w->animation_center_y + w->animation_velocity_y * delta_secs;
-			double new_animation_w =
-				w->animation_w + w->animation_velocity_w * delta_secs;
-			double new_animation_h =
-				w->animation_h + w->animation_velocity_h * delta_secs;
-
-			// Negative new width/height causes segfault and it can happen
-			// when clamping disabled and shading a window
-			if (new_animation_h < 0)
-				new_animation_h = 0;
-
-			if (new_animation_w < 0)
-				new_animation_w = 0;
-
-			if (ps->o.animation_clamping) {
-				w->animation_center_x = clamp(
-					new_animation_x,
-					min2(w->animation_center_x, w->animation_dest_center_x),
-					max2(w->animation_center_x, w->animation_dest_center_x));
-				w->animation_center_y = clamp(
-					new_animation_y,
-					min2(w->animation_center_y, w->animation_dest_center_y),
-					max2(w->animation_center_y, w->animation_dest_center_y));
-				w->animation_w =
-					clamp(new_animation_w,
-							min2(w->animation_w, w->animation_dest_w),
-							max2(w->animation_w, w->animation_dest_w));
-				w->animation_h =
-					clamp(new_animation_h,
-							min2(w->animation_h, w->animation_dest_h),
-				 			max2(w->animation_h, w->animation_dest_h));
-			} else {
-				w->animation_center_x = new_animation_x;
-				w->animation_center_y = new_animation_y;
-				w->animation_w = new_animation_w;
-				w->animation_h = new_animation_h;
-			}
-
-			// Now we are done doing the math; we just need to submit our
-			// changes (if there are any).
-
-			struct win_geometry old_g = w->g;
-			double old_animation_progress = w->animation_progress;
-			new_animation_x = round(w->animation_center_x - w->animation_w * 0.5);
-			new_animation_y = round(w->animation_center_y - w->animation_h * 0.5);
-			new_animation_w = round(w->animation_w);
-			new_animation_h = round(w->animation_h);
-
-			bool position_changed =
-				new_animation_x != old_g.x || new_animation_y != old_g.y;
-			bool size_changed =
-				new_animation_w != old_g.width || new_animation_h != old_g.height;
-			bool geometry_changed = position_changed || size_changed;
-
-			// Mark past window region with damage
-			if (was_painted && geometry_changed)
-				add_damage_from_win(ps, w);
-
-			double x_dist = w->animation_dest_center_x - w->animation_center_x;
-			double y_dist = w->animation_dest_center_y - w->animation_center_y;
-			double w_dist = w->animation_dest_w - w->animation_w;
-			double h_dist = w->animation_dest_h - w->animation_h;
-			w->animation_progress =
-				1.0 - w->animation_inv_og_distance *
-					sqrt(x_dist * x_dist + y_dist * y_dist +
-							w_dist * w_dist + h_dist * h_dist);
-
-			// When clamping disabled we don't want the overlayed image to
-			// fade in again because process is moving to negative value
-			if (w->animation_progress < old_animation_progress)
-				w->animation_progress = old_animation_progress;
-
-			w->g.x = (int16_t)new_animation_x;
-			w->g.y = (int16_t)new_animation_y;
-			w->g.width = (uint16_t)new_animation_w;
-			w->g.height = (uint16_t)new_animation_h;
-
-
-			if (w->animation_is_tag > ANIM_IN_TAG && (((w->animation_is_tag & ANIM_FADE) && w->opacity_target == w->opacity)  || ((w->g.width == 0 || w->g.height == 0) && (w->animation_dest_w == 0 || w->animation_dest_h == 0)))) {
-					w->g.x = w->pending_g.x;
-					w->g.y = w->pending_g.y;
-					if (ps->o.animation_for_next_tag < OPEN_WINDOW_ANIMATION_ZOOM) {
-						w->g.width = w->pending_g.width;
-						w->g.height = w->pending_g.height;
-					} else {
-						w->g.width = 0;
-						w->g.height = 0;
-					}
-				}
-
-			// Submit window size change
-			if (size_changed) {
-				win_on_win_size_change(ps, w);
-
-				pixman_region32_clear(&w->bounding_shape);
-				pixman_region32_fini(&w->bounding_shape);
-				pixman_region32_init_rect(&w->bounding_shape, 0, 0,
-				                          (uint)w->widthb, (uint)w->heightb);
-
-				if (w->state != WSTATE_UNMAPPED && w->state != WSTATE_DESTROYING && w->state != WSTATE_UNMAPPING) {
-					win_clear_flags(w, WIN_FLAGS_PIXMAP_STALE);
-					win_process_image_flags(ps, w);
-				}
-			}
-			// Mark new window region with damage
-			if (was_painted && geometry_changed) {
-				add_damage_from_win(ps, w);
-				w->reg_ignore_valid = false;
-			}
-
-			// We can't check for 1 here as sometimes 1 = 0.999999999999999
-			// in case of floating numbers
-			if (w->animation_progress >= 0.999999999) {
-				w->animation_progress = 1;
-				w->animation_velocity_x = 0.0;
-				w->animation_velocity_y = 0.0;
-				w->animation_velocity_w = 0.0;
-				w->animation_velocity_h = 0.0;
-				w->opacity = win_calc_opacity_target(ps, w);
-			}
+		if (w->state != WSTATE_UNMAPPED && win_step_animation(ps, w, delta_secs)) {
 			*animation_running = true;
 		}
 
@@ -1102,7 +951,12 @@ paint_preprocess(session_t *ps, bool *fade_running, bool *animation_running) {
 		}
 
 
-		if (w->opacity != w->opacity_target) {
+		// A window in a transition state must be checked even when its
+		// opacity is already at the target: a window that a tag switch faded
+		// out is at 0 when it gets destroyed, and would never finish
+		// destroying otherwise.
+		if (w->opacity != w->opacity_target ||
+		    (w->state != WSTATE_MAPPED && w->state != WSTATE_UNMAPPED)) {
 			// Run fading
 			if (run_fade(ps, &w, steps)) {
 				*fade_running = true;
@@ -1138,9 +992,6 @@ paint_preprocess(session_t *ps, bool *fade_running, bool *animation_running) {
 			}
 		}
 	}
-
-	if (animation_running)
-		ps->animation_time = now;
 
 	// Opacity will not change, from now on.
 	rc_region_t *last_reg_ignore = rc_region_new();
@@ -2064,7 +1915,7 @@ static void draw_callback_impl(EV_P_ session_t *ps, int revents attr_unused) {
 		ps->fade_time = 0L;
 	}
 	if (!animation_running) {
-		ps->animation_time = 0L;
+		ps->animation_time = 0;
 	}
 
 	ps->render_queued = false;
@@ -2202,7 +2053,7 @@ static session_t *session_init(int argc, char **argv, Display *dpy,
 	    .redirected = false,
 	    .alpha_picts = NULL,
 	    .fade_time = 0L,
-	    .animation_time = 0L,
+	    .animation_time = 0,
 	    .pending_reply_head = NULL,
 	    .pending_reply_tail = NULL,
 	    .quit = false,
