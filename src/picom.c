@@ -2578,7 +2578,6 @@ static session_t *session_init(int argc, char **argv, Display *dpy,
 	ev_init(&ps->animation_timer, animation_timer_callback);
 	ev_init(&ps->render_watchdog, render_watchdog_callback);
 
-
 	// Set up SIGUSR1 signal handler to reset program
 	ev_signal_init(&ps->usr1_signal, reset_enable, SIGUSR1);
 	ev_signal_init(&ps->int_signal, exit_enable, SIGINT);
