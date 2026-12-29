@@ -2,6 +2,7 @@
 // Copyright (c) 2011-2013, Christopher Jeffrey
 // Copyright (c) 2013 Richard Grenville <pyxlcy@gmail.com>
 #pragma once
+#include <math.h>
 #include <stdbool.h>
 #include <xcb/damage.h>
 #include <xcb/render.h>
@@ -96,17 +97,22 @@ struct win_geometry {
 	uint16_t border_width;
 };
 
-enum {
-    // dwm_mask
-    ANIM_PREV_TAG = 1,
-    ANIM_NEXT_TAG = (1 << 1),
-    ANIM_UNMAP = (1 << 2),
-    ANIM_SPECIAL_MINIMIZE = (1 << 3),
-    // animation_is_tag
-    ANIM_IN_TAG = 1,
-    ANIM_SLOW = (1 << 1),
-    ANIM_FAST = (1 << 2),
-    ANIM_FADE = (1 << 3),
+/// What a running window animation is for. It picks the spring stiffness and
+/// what happens when the animation ends.
+enum win_anim_kind {
+	WIN_ANIM_NONE = 0,
+	/// The window was mapped on the visible tag
+	WIN_ANIM_OPEN,
+	/// The window is being unmapped or destroyed
+	WIN_ANIM_CLOSE,
+	/// The window moved or was resized while staying on screen
+	WIN_ANIM_MOVE,
+	/// The window manager moved the window on screen from its hidden spot
+	/// (a tag switch)
+	WIN_ANIM_TAG_IN,
+	/// The window manager moved the window from the screen to its hidden
+	/// spot (a tag switch)
+	WIN_ANIM_TAG_OUT,
 };
 
 struct managed_win {
@@ -166,8 +172,6 @@ struct managed_win {
 	/// opacity state, window geometry, window mapped/unmapped state,
 	/// window mode of the windows above. DOES NOT INCLUDE the body of THIS WINDOW.
 	/// NULL means reg_ignore has not been calculated for this window.
-        /// 1 = tag prev  , 2 = tag next, 4 = unmap
-	uint32_t dwm_mask;
 	rc_region_t *reg_ignore;
 	/// Whether the reg_ignore of all windows beneath this window are valid
 	bool reg_ignore_valid;
@@ -198,11 +202,22 @@ struct managed_win {
 	/// Inverse of the window distance at the start of animation, for
 	/// tracking animation progress
 	double animation_inv_og_distance;
-	/// Animation info if it is a tag change & check if its changing window sizes
-    	/// 0: no tag change
-    	/// 1: normal tag change animation
-    	/// 2: tag change animation that effects window size
-    	uint16_t animation_is_tag;
+	/// Seconds the current animation has been running
+	double animation_elapsed;
+	/// What the current animation is for
+	enum win_anim_kind animation_kind;
+	/// Whether a tag animation runs at 1.5 times the tag stiffness (used by the
+	/// shrinking animations: zoom, minimize, squeeze, squeeze-bottom)
+	bool animation_fast;
+	/// Last geometry the X server reported that the animation logic has seen.
+	/// Unlike `g`, it is never an in-between animated value, so it tells
+	/// whether the window manager has hidden the window (tag switch).
+	struct win_geometry animation_real_g;
+	/// Whether the window is faded out because a tag switch hid it
+	bool tag_faded_out;
+	/// Whether the animation rules allowed this window to animate the last
+	/// time its geometry was processed
+	bool animation_allowed;
 
 	// Client window related members
 	/// ID of the top-level client window of the window.
@@ -498,6 +513,16 @@ void win_set_properties_stale(struct managed_win *w, const xcb_atom_t *prop, int
 
 /// Determine if a window should animate
 bool attr_pure win_should_animate(session_t *ps, const struct managed_win *w);
+
+/// Whether a window animation is running
+static inline bool win_is_animating(const struct managed_win *w) {
+	return !isnan(w->animation_progress) && w->animation_progress < 1.0;
+}
+
+/// Advance the animation of a window by `dt` seconds, damaging what it changes.
+///
+/// @return whether the animation is still running
+bool win_step_animation(session_t *ps, struct managed_win *w, double dt);
 
 static inline attr_unused void win_set_property_stale(struct managed_win *w, xcb_atom_t prop) {
 	return win_set_properties_stale(w, (xcb_atom_t[]){prop}, 1);

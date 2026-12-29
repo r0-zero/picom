@@ -484,171 +484,478 @@ static void win_update_properties(session_t *ps, struct managed_win *w) {
 	win_clear_all_properties_stale(w);
 }
 
-static void init_animation(session_t *ps, struct managed_win *w) {
-	CLEAR_MASK(w->animation_is_tag)
-	static int32_t randr_mon_center_x, randr_mon_center_y;
-	if (w->randr_monitor != -1) {
-		auto e = pixman_region32_extents(&ps->monitors.regions[w->randr_monitor]);
-		randr_mon_center_x = (e->x2 + e->x1) / 2, randr_mon_center_y = (e->y2 + e->y1) / 2;
-	} else {
-		randr_mon_center_x = ps->root_width / 2, randr_mon_center_y = ps->root_height / 2;
-	}
-	static double *anim_x, *anim_y, *anim_w, *anim_h;
-	enum open_window_animation animation;
+/// A window rectangle for animations, by its center and size
+struct anim_rect {
+	double cx, cy, w, h;
+};
 
+static inline struct anim_rect anim_rect_of(const struct win_geometry *g) {
+	return (struct anim_rect){
+	    .cx = g->x + g->width * 0.5,
+	    .cy = g->y + g->height * 0.5,
+	    .w = g->width,
+	    .h = g->height,
+	};
+}
 
-	animation = ps->o.animation_for_open_window;
+/// Whether a window with geometry `g` lies entirely outside the root window.
+/// pdwm (like dwm) hides the windows of other tags by moving them there.
+static bool win_geometry_is_hidden(const session_t *ps, const struct win_geometry *g) {
+	int right = g->x + g->width + g->border_width * 2;
+	int bottom = g->y + g->height + g->border_width * 2;
+	return right <= 0 || bottom <= 0 || g->x >= ps->root_width ||
+	       g->y >= ps->root_height;
+}
 
-	if (w->window_type != WINTYPE_TOOLTIP &&
-		wid_has_prop(ps, w->client_win, ps->atoms->aWM_TRANSIENT_FOR)) {
-		animation = ps->o.animation_for_transient_window;
-	}
-
-	if (ps->o.wintype_option[w->window_type].animation != OPEN_WINDOW_ANIMATION_INVALID
-		&& !w->dwm_mask) {
-		animation = ps->o.wintype_option[w->window_type].animation;
-	}
-
-	anim_x = &w->animation_center_x, anim_y = &w->animation_center_y;
-	anim_w = &w->animation_w, anim_h = &w->animation_h;
-
-        if (w->dwm_mask & ANIM_PREV_TAG) {
-		animation = ps->o.animation_for_prev_tag;
-
-		if (ps->o.enable_fading_prev_tag) {
-		w->opacity_target_old = fmax(w->opacity_target, w->opacity_target_old);
-		w->state = WSTATE_FADING;
-		w->animation_is_tag |= ANIM_FADE;
+/// Center of the monitor that holds the center of `r`, or of the root window
+/// when no monitor does.
+static void anim_monitor_center(const session_t *ps, const struct anim_rect *r,
+                                double *x, double *y) {
+	for (int i = 0; i < ps->monitors.count; i++) {
+		auto e = pixman_region32_extents(&ps->monitors.regions[i]);
+		if (r->cx >= e->x1 && r->cx < e->x2 && r->cy >= e->y1 && r->cy < e->y2) {
+			*x = (e->x1 + e->x2) * 0.5;
+			*y = (e->y1 + e->y2) * 0.5;
+			return;
 		}
-		if (ps->o.animation_for_prev_tag >= OPEN_WINDOW_ANIMATION_ZOOM) {
-		w->animation_is_tag |= ANIM_FAST;
-		w->dwm_mask |= ANIM_SPECIAL_MINIMIZE;
-		goto revert;
-		}
-		w->animation_is_tag |= ANIM_SLOW;
-        } else if (w->dwm_mask & ANIM_NEXT_TAG) {
-		animation = ps->o.animation_for_next_tag;
-		w->animation_is_tag |= animation >= OPEN_WINDOW_ANIMATION_ZOOM ? ANIM_FAST : ANIM_SLOW;
-		if (ps->o.enable_fading_next_tag) {
-		w->opacity = 0.0;
-		w->state = WSTATE_FADING;
-		}
-        } else if (w->dwm_mask & ANIM_UNMAP) {
-		animation = ps->o.animation_for_unmap_window;
-		revert:
-		anim_x = &w->animation_dest_center_x, anim_y = &w->animation_dest_center_y;
-		anim_w = &w->animation_dest_w, anim_h = &w->animation_dest_h;
-        }
+	}
+	*x = ps->root_width * 0.5;
+	*y = ps->root_height * 0.5;
+}
 
-	double angle;
-	switch (animation) {
-	case OPEN_WINDOW_ANIMATION_NONE:  // No animation
-		w->animation_center_x = w->pending_g.x + w->pending_g.width * 0.5;
-		w->animation_center_y = w->pending_g.y + w->pending_g.height * 0.5;
-		w->animation_w = w->pending_g.width;
-		w->animation_h = w->pending_g.height;
+/// The rectangle a window animates from when it appears, or to when it goes
+/// away, with animation `anim`, around its on-screen rectangle `ref`.
+///
+/// `offscreen` is where the window manager keeps the window while it is hidden.
+/// It is given only for tag switches, and makes the slide-in/slide-out family
+/// slide between the screen and that spot.
+static struct anim_rect anim_edge_rect(const session_t *ps, enum open_window_animation anim,
+                                       struct anim_rect ref,
+                                       const struct anim_rect *offscreen) {
+	double mon_x, mon_y;
+	anim_monitor_center(ps, &ref, &mon_x, &mon_y);
+	struct anim_rect r = ref;
+	switch (anim) {
+	case OPEN_WINDOW_ANIMATION_NONE: break;
+	case OPEN_WINDOW_ANIMATION_FLYIN: {
+		// A random point outside the screen
+		double angle = 2 * M_PI * ((double)rand() / RAND_MAX);
+		double radius = sqrt((double)ps->root_width * ps->root_width +
+		                     (double)ps->root_height * ps->root_height);
+		r = (struct anim_rect){mon_x + radius * cos(angle),
+		                       mon_y + radius * sin(angle), 0, 0};
 		break;
-	case OPEN_WINDOW_ANIMATION_FLYIN: // Fly-in from a random point outside the screen
-		// Compute random point off screen
-		angle = 2 * M_PI * ((double)rand() / RAND_MAX);
-		const double radius =
-		    sqrt(ps->root_width * ps->root_width + ps->root_height * ps->root_height);
-
-		// Set animation
-		*anim_x = randr_mon_center_x + radius * cos(angle);
-		*anim_y = randr_mon_center_y + radius * sin(angle);
-		*anim_w = 0;
-		*anim_h = 0;
+	}
+	case OPEN_WINDOW_ANIMATION_SLIDE_UP:
+		r = (struct anim_rect){ref.cx, ref.cy + ref.h * 0.5, ref.w, 0};
 		break;
-	case OPEN_WINDOW_ANIMATION_SLIDE_UP: // Slide up the image, without changing its location
-		*anim_x = w->pending_g.x + w->pending_g.width * 0.5;
-		*anim_y = w->pending_g.y + w->pending_g.height;
-		*anim_w = w->pending_g.width;
-		*anim_h = 0;
+	case OPEN_WINDOW_ANIMATION_SLIDE_DOWN:
+		r = (struct anim_rect){ref.cx, ref.cy - ref.h * 0.5, ref.w, 0};
 		break;
-	case OPEN_WINDOW_ANIMATION_SLIDE_DOWN:  // Slide down the image, without changing its location
-		*anim_x = w->pending_g.x + w->pending_g.width * 0.5;
-		*anim_y = w->pending_g.y;
-		*anim_w = w->pending_g.width;
-		*anim_h = 0;
+	case OPEN_WINDOW_ANIMATION_SLIDE_LEFT:
+		r = (struct anim_rect){ref.cx + ref.w * 0.5, ref.cy, 0, ref.h};
 		break;
-	case OPEN_WINDOW_ANIMATION_SLIDE_LEFT:  // Slide left the image, without changing its location
-		*anim_x = w->pending_g.x + w->pending_g.width;
-		*anim_y = w->pending_g.y + w->pending_g.height * 0.5;
-		*anim_w = 0;
-		*anim_h = w->pending_g.height;
-		break;
-	case OPEN_WINDOW_ANIMATION_SLIDE_RIGHT: // Slide right the image, without changing its location
-		*anim_x = w->pending_g.x;
-		*anim_y = w->pending_g.y + w->pending_g.height * 0.5;
-		*anim_w = 0;
-		*anim_h = w->pending_g.height;
+	case OPEN_WINDOW_ANIMATION_SLIDE_RIGHT:
+		r = (struct anim_rect){ref.cx - ref.w * 0.5, ref.cy, 0, ref.h};
 		break;
 	case OPEN_WINDOW_ANIMATION_SLIDE_IN:
-		*anim_x = w->pending_g.x + w->pending_g.width * 0.5;
-		*anim_y = w->pending_g.y + w->pending_g.height * 0.5;
-		*anim_w = w->pending_g.width;
-		*anim_h = w->pending_g.height;
-		break;
-	case OPEN_WINDOW_ANIMATION_SLIDE_IN_CENTER:
-		*anim_x = randr_mon_center_x;
-		*anim_y = w->g.y + w->pending_g.height * 0.5;
-		*anim_w = w->pending_g.width;
-		*anim_h = w->pending_g.height;
+		// Without a hidden spot there is nothing to slide from, so this is
+		// a fade only, as before.
+		if (offscreen) {
+			r.cy = offscreen->cy;
+		}
 		break;
 	case OPEN_WINDOW_ANIMATION_SLIDE_OUT:
-		w->animation_dest_center_x = w->pending_g.x + w->pending_g.width * 0.5;
-		w->animation_dest_center_y = w->pending_g.y;
-		w->animation_dest_w = w->pending_g.width;
-		w->animation_dest_h = w->pending_g.height;
+		r.cy = offscreen ? offscreen->cy : ref.cy - ref.h * 0.5;
+		break;
+	case OPEN_WINDOW_ANIMATION_SLIDE_IN_CENTER:
+		r.cx = mon_x;
+		if (offscreen) {
+			r.cy = offscreen->cy;
+		}
 		break;
 	case OPEN_WINDOW_ANIMATION_SLIDE_OUT_CENTER:
-		w->animation_dest_center_x = randr_mon_center_x;
-		w->animation_dest_center_y = w->pending_g.y;
-		w->animation_dest_w = w->pending_g.width;
-		w->animation_dest_h = w->pending_g.height;
+		r.cx = mon_x;
+		r.cy = offscreen ? offscreen->cy : ref.cy - ref.h * 0.5;
 		break;
-	case OPEN_WINDOW_ANIMATION_ZOOM:  // Zoom-in the image, without changing its location
-		if (w->dwm_mask & ANIM_SPECIAL_MINIMIZE) {
-			*anim_x = w->g.x + w->g.width * 0.5;
-			*anim_y = w->g.y + w->g.height * 0.5;
-		} else {
-			*anim_x = w->pending_g.x + w->pending_g.width * 0.5;
-			*anim_y = w->pending_g.y + w->pending_g.height * 0.5;
-		}
-		*anim_w = 0;
-		*anim_h = 0;
-		break;
+	case OPEN_WINDOW_ANIMATION_ZOOM: r.w = r.h = 0; break;
 	case OPEN_WINDOW_ANIMATION_MINIMIZE:
-		*anim_x = randr_mon_center_x;
-		*anim_y = randr_mon_center_y;
-		*anim_w = 0;
-		*anim_h = 0;
+		r = (struct anim_rect){mon_x, mon_y, 0, 0};
 		break;
-	case OPEN_WINDOW_ANIMATION_SQUEEZE:
-		if (w->dwm_mask & ANIM_PREV_TAG) {
-			*anim_h = 0;
-		} else {
-			*anim_x = w->pending_g.x + w->pending_g.width * 0.5;
-			*anim_y = w->pending_g.y + w->pending_g.height * 0.5;
-			*anim_w = w->pending_g.width;
-			*anim_h = 0;
-		}
-		break;
+	case OPEN_WINDOW_ANIMATION_SQUEEZE: r.h = 0; break;
 	case OPEN_WINDOW_ANIMATION_SQUEEZE_BOTTOM:
-		if (w->dwm_mask & ANIM_PREV_TAG) {
-			*anim_y = w->g.y + w->g.height;
-			*anim_h = 0;
-		} else {
-			w->animation_center_x = w->pending_g.x + w->pending_g.width * 0.5;
-			w->animation_center_y = w->pending_g.y + w->pending_g.height;
-			w->animation_w = w->pending_g.width;
-			*anim_h = 0;
-			*anim_y = w->pending_g.y + w->pending_g.height;
-		}
+		r.cy = ref.cy + ref.h * 0.5;
+		r.h = 0;
 		break;
 	case OPEN_WINDOW_ANIMATION_INVALID: assert(false); break;
 	}
+	return r;
+}
+
+/// Where the window is drawn right now
+static struct anim_rect win_anim_current_rect(const struct managed_win *w) {
+	if (win_is_animating(w)) {
+		return (struct anim_rect){w->animation_center_x, w->animation_center_y,
+		                          w->animation_w, w->animation_h};
+	}
+	return anim_rect_of(&w->g);
+}
+
+static void win_anim_set_geometry(struct managed_win *w, const struct anim_rect *r) {
+	w->g.x = (int16_t)round(r->cx - r->w * 0.5);
+	w->g.y = (int16_t)round(r->cy - r->h * 0.5);
+	w->g.width = (uint16_t)round(fmax(r->w, 0));
+	w->g.height = (uint16_t)round(fmax(r->h, 0));
+}
+
+/// Start a spring animation of `w` from `from` to `to`.
+static void win_anim_start(struct managed_win *w, enum win_anim_kind kind,
+                           struct anim_rect from, struct anim_rect to, bool keep_velocity) {
+	w->animation_kind = kind;
+	w->animation_center_x = from.cx;
+	w->animation_center_y = from.cy;
+	w->animation_w = from.w;
+	w->animation_h = from.h;
+	w->animation_dest_center_x = to.cx;
+	w->animation_dest_center_y = to.cy;
+	w->animation_dest_w = to.w;
+	w->animation_dest_h = to.h;
+	if (!keep_velocity) {
+		w->animation_velocity_x = 0;
+		w->animation_velocity_y = 0;
+		w->animation_velocity_w = 0;
+		w->animation_velocity_h = 0;
+	}
+
+	double x_dist = to.cx - from.cx;
+	double y_dist = to.cy - from.cy;
+	double w_dist = to.w - from.w;
+	double h_dist = to.h - from.h;
+	double dist = sqrt(x_dist * x_dist + y_dist * y_dist + w_dist * w_dist +
+	                   h_dist * h_dist);
+	w->animation_inv_og_distance = dist > 0 ? 1.0 / dist : 0;
+	w->animation_elapsed = 0;
+	w->animation_progress = 0.0;
+}
+
+static void win_anim_stop(struct managed_win *w) {
+	w->animation_kind = WIN_ANIM_NONE;
+	w->animation_velocity_x = 0;
+	w->animation_velocity_y = 0;
+	w->animation_velocity_w = 0;
+	w->animation_velocity_h = 0;
+	w->animation_progress = 1.0;
+}
+
+static void win_release_old_image(session_t *ps, struct managed_win *w) {
+	if (w->old_win_image) {
+		ps->backend_data->ops->release_image(ps->backend_data, w->old_win_image);
+		w->old_win_image = NULL;
+	}
+}
+
+/// Opacity change for a window that a tag switch shows again
+static void win_tag_fade_in(session_t *ps, struct managed_win *w) {
+	if (w->tag_faded_out) {
+		// Fade back in from wherever the fade out got to
+		w->tag_faded_out = false;
+		win_update_opacity_target(ps, w);
+		if (!ps->o.enable_fading_next_tag) {
+			CHECK(!win_skip_fading(ps, w));
+		}
+		return;
+	}
+	if (ps->o.enable_fading_next_tag && w->opacity_target > 0) {
+		w->opacity = 0;
+		if (w->state == WSTATE_MAPPED) {
+			w->opacity_target_old = 0;
+			w->state = WSTATE_FADING;
+		}
+	}
+}
+
+/// Pick the animation for a geometry change of a mapped window, and start it.
+///
+/// `was_visible` is false when the window was just mapped.
+static void win_update_geometry_animated(session_t *ps, struct managed_win *w,
+                                         bool was_visible) {
+	bool was_hidden = win_geometry_is_hidden(ps, &w->animation_real_g);
+	bool now_hidden = win_geometry_is_hidden(ps, &w->pending_g);
+	struct anim_rect cur = win_anim_current_rect(w);
+	struct anim_rect target = anim_rect_of(&w->pending_g);
+	w->g.border_width = w->pending_g.border_width;
+
+	if (!was_visible) {
+		win_release_old_image(ps, w);
+		if (now_hidden) {
+			// Mapped on a tag that is not shown, nothing to see
+			w->g = w->pending_g;
+			win_anim_stop(w);
+			return;
+		}
+		auto anim = ps->o.animation_for_open_window;
+		if (w->window_type != WINTYPE_TOOLTIP &&
+		    wid_has_prop(ps, w->client_win, ps->atoms->aWM_TRANSIENT_FOR)) {
+			anim = ps->o.animation_for_transient_window;
+		}
+		if (ps->o.wintype_option[w->window_type].animation !=
+		    OPEN_WINDOW_ANIMATION_INVALID) {
+			anim = ps->o.wintype_option[w->window_type].animation;
+		}
+		struct anim_rect from = anim_edge_rect(ps, anim, target, NULL);
+		win_anim_start(w, WIN_ANIM_OPEN, from, target, false);
+		win_anim_set_geometry(w, &from);
+		return;
+	}
+
+	if (!was_hidden && now_hidden) {
+		// A tag switch hides the window: animate it out from where it is
+		// now, around its last on-screen rectangle.
+		win_release_old_image(ps, w);
+		auto anim = ps->o.animation_for_prev_tag;
+		struct anim_rect ref = anim_rect_of(&w->animation_real_g);
+		struct anim_rect to = anim_edge_rect(ps, anim, ref, &target);
+		win_anim_start(w, WIN_ANIM_TAG_OUT, cur, to, win_is_animating(w));
+		w->animation_fast = anim >= OPEN_WINDOW_ANIMATION_ZOOM;
+		if (ps->o.enable_fading_prev_tag && !w->tag_faded_out) {
+			w->tag_faded_out = true;
+			win_update_opacity_target(ps, w);
+		}
+		return;
+	}
+
+	if (was_hidden && !now_hidden) {
+		// A tag switch shows the window
+		win_release_old_image(ps, w);
+		auto anim = ps->o.animation_for_next_tag;
+		if (w->animation_kind == WIN_ANIM_TAG_OUT && win_is_animating(w)) {
+			// Switched back before the window was gone: turn around
+			// smoothly from where it is.
+			win_anim_start(w, WIN_ANIM_TAG_IN, cur, target, true);
+		} else {
+			struct anim_rect off = anim_rect_of(&w->animation_real_g);
+			struct anim_rect from = anim_edge_rect(ps, anim, target, &off);
+			win_anim_start(w, WIN_ANIM_TAG_IN, from, target, false);
+			win_anim_set_geometry(w, &from);
+		}
+		w->animation_fast = anim >= OPEN_WINDOW_ANIMATION_ZOOM;
+		win_tag_fade_in(ps, w);
+		return;
+	}
+
+	if (now_hidden) {
+		// Moved while hidden. A tag-out animation that is still running
+		// keeps going and lands on the new spot when it ends.
+		if (!(w->animation_kind == WIN_ANIM_TAG_OUT && win_is_animating(w))) {
+			w->g = w->pending_g;
+			win_anim_stop(w);
+		}
+		return;
+	}
+
+	// Moved or resized on screen: retarget from where the window is drawn now,
+	// keeping its speed, so a change in the middle of an animation is smooth.
+	bool resized = w->pending_g.width != w->animation_real_g.width ||
+	               w->pending_g.height != w->animation_real_g.height;
+	enum win_anim_kind kind = w->animation_kind;
+	if (!win_is_animating(w) || kind == WIN_ANIM_NONE) {
+		kind = WIN_ANIM_MOVE;
+	}
+	win_anim_start(w, kind, cur, target, win_is_animating(w));
+
+	// Keep a copy of the old content to cross-fade while the window is
+	// resized. We only grab images if w->reg_ignore_valid is true as
+	// there's an ev_shape_notify() event fired quickly on new windows
+	// for e.g. in case of Firefox main menu and ev_shape_notify()
+	// sets the win_set_flags(w, WIN_FLAGS_SIZE_STALE); which
+	// breaks the new image captured and because this same event
+	// also sets w->reg_ignore_valid = false; too we check for it
+	if (resized && kind == WIN_ANIM_MOVE && w->reg_ignore_valid) {
+		win_release_old_image(ps, w);
+		if (w->win_image) {
+			w->old_win_image = ps->backend_data->ops->clone_image(
+			    ps->backend_data, w->win_image, &w->bounding_shape);
+		}
+	}
+}
+
+/// Start the close animation of a window that is being unmapped
+static void win_start_close_animation(session_t *ps, struct managed_win *w) {
+	win_release_old_image(ps, w);
+	w->tag_faded_out = false;
+	if (!ps->o.animations || !w->animation_allowed ||
+	    ps->o.animation_for_unmap_window == OPEN_WINDOW_ANIMATION_NONE ||
+	    win_geometry_is_hidden(ps, &w->animation_real_g)) {
+		// Nothing to animate, or it is on a tag that is not shown
+		if (win_is_animating(w) && !(w->g.x == w->pending_g.x && w->g.y == w->pending_g.y &&
+		                             w->g.width == w->pending_g.width &&
+		                             w->g.height == w->pending_g.height)) {
+			// Closed in the middle of an animation (e.g. while a tag switch
+			// was hiding it): don't leave it frozen on screen while it fades.
+			add_damage_from_win(ps, w);
+			w->g = w->pending_g;
+			win_on_win_size_change(ps, w);
+		}
+		win_anim_stop(w);
+		return;
+	}
+	struct anim_rect ref = anim_rect_of(&w->animation_real_g);
+	struct anim_rect to =
+	    anim_edge_rect(ps, ps->o.animation_for_unmap_window, ref, NULL);
+	win_anim_start(w, WIN_ANIM_CLOSE, win_anim_current_rect(w), to,
+	               win_is_animating(w));
+}
+
+/// Largest integration step of the spring, in seconds. Splitting a frame into
+/// steps this short keeps the spring stable and makes it look the same at any
+/// refresh rate.
+#define ANIM_MAX_STEP (1.0 / 480.0)
+/// Longest frame time fed to the spring. A longer stall (a slow frame, the
+/// first frame after idle) would otherwise make windows jump.
+#define ANIM_MAX_FRAME_TIME (1.0 / 20.0)
+/// An animation is done when every edge is within this many pixels of its
+/// destination...
+#define ANIM_DONE_DISTANCE 0.5
+/// ...and moves slower than this, in pixels per second
+#define ANIM_DONE_SPEED 30.0
+/// Safety net for odd spring settings: no animation runs longer than this
+#define ANIM_MAX_DURATION 4.0
+
+static inline void anim_spring_step(double *pos, double *vel, double dest, double k,
+                                    double damping, double mass, double dt, bool clamping) {
+	double before = dest - *pos;
+	*vel += (k * before - damping * *vel) / mass * dt;
+	*pos += *vel * dt;
+	if (clamping && (dest - *pos) * before <= 0) {
+		// Passed (or reached) the destination: stop there instead of
+		// overshooting
+		*pos = dest;
+		*vel = 0;
+	}
+}
+
+bool win_step_animation(session_t *ps, struct managed_win *w, double dt) {
+	if (!win_is_animating(w)) {
+		return false;
+	}
+	const bool was_painted = w->to_paint;
+
+	double k = ps->o.animation_stiffness;
+	if (w->animation_kind == WIN_ANIM_TAG_IN || w->animation_kind == WIN_ANIM_TAG_OUT) {
+		k = ps->o.animation_stiffness_tag_change * (w->animation_fast ? 1.5 : 1.0);
+	}
+	const double c = ps->o.animation_dampening;
+	const double m = ps->o.animation_window_mass > 0 ? ps->o.animation_window_mass : 1.0;
+	const bool clamping = ps->o.animation_clamping;
+
+	dt = clamp(dt, 0, ANIM_MAX_FRAME_TIME);
+	w->animation_elapsed += dt;
+	int steps = (int)ceil(dt / ANIM_MAX_STEP);
+	double h = steps > 0 ? dt / steps : 0;
+	for (int i = 0; i < steps; i++) {
+		anim_spring_step(&w->animation_center_x, &w->animation_velocity_x,
+		                 w->animation_dest_center_x, k, c, m, h, clamping);
+		anim_spring_step(&w->animation_center_y, &w->animation_velocity_y,
+		                 w->animation_dest_center_y, k, c, m, h, clamping);
+		anim_spring_step(&w->animation_w, &w->animation_velocity_w,
+		                 w->animation_dest_w, k, c, m, h, clamping);
+		anim_spring_step(&w->animation_h, &w->animation_velocity_h,
+		                 w->animation_dest_h, k, c, m, h, clamping);
+	}
+	// A negative size can happen without clamping, e.g. when squeezing
+	w->animation_w = fmax(w->animation_w, 0);
+	w->animation_h = fmax(w->animation_h, 0);
+
+	double x_dist = w->animation_dest_center_x - w->animation_center_x;
+	double y_dist = w->animation_dest_center_y - w->animation_center_y;
+	double w_dist = w->animation_dest_w - w->animation_w;
+	double h_dist = w->animation_dest_h - w->animation_h;
+	// Compare edges, not centers: half the size change moves each edge
+	bool settled =
+	    fabs(x_dist) + fabs(w_dist) * 0.5 < ANIM_DONE_DISTANCE &&
+	    fabs(y_dist) + fabs(h_dist) * 0.5 < ANIM_DONE_DISTANCE &&
+	    fabs(w->animation_velocity_x) < ANIM_DONE_SPEED &&
+	    fabs(w->animation_velocity_y) < ANIM_DONE_SPEED &&
+	    fabs(w->animation_velocity_w) < ANIM_DONE_SPEED &&
+	    fabs(w->animation_velocity_h) < ANIM_DONE_SPEED;
+	if (w->animation_elapsed >= ANIM_MAX_DURATION) {
+		log_debug("Animation of window %#010x (%s) took too long, ending it",
+		          w->base.id, w->name);
+		settled = true;
+	}
+
+	double progress =
+	    1.0 - w->animation_inv_og_distance *
+	              sqrt(x_dist * x_dist + y_dist * y_dist + w_dist * w_dist +
+	                   h_dist * h_dist);
+	// Without clamping the spring overshoots; the cross-fade of the content
+	// should not go backwards because of that.
+	progress = clamp(progress, w->animation_progress, 0.999);
+
+	bool done = false;
+	if (settled) {
+		w->animation_center_x = w->animation_dest_center_x;
+		w->animation_center_y = w->animation_dest_center_y;
+		w->animation_w = w->animation_dest_w;
+		w->animation_h = w->animation_dest_h;
+		w->animation_velocity_x = w->animation_velocity_y = 0;
+		w->animation_velocity_w = w->animation_velocity_h = 0;
+		// A window that a tag switch hides stays where it vanished until
+		// its fade out is over too
+		done = !(w->animation_kind == WIN_ANIM_TAG_OUT && w->tag_faded_out &&
+		         w->opacity != w->opacity_target &&
+		         w->animation_elapsed < ANIM_MAX_DURATION);
+	}
+	w->animation_progress = progress;
+
+	struct win_geometry old_g = w->g;
+	struct anim_rect r = win_anim_current_rect(w);
+	win_anim_set_geometry(w, &r);
+	if (done) {
+		if (w->animation_kind == WIN_ANIM_TAG_OUT) {
+			// Put the window where the window manager keeps it, so no
+			// leftover (like a zero-size window's border) stays on screen
+			w->g = w->pending_g;
+		}
+		win_anim_stop(w);
+		win_release_old_image(ps, w);
+	}
+
+	bool size_changed = w->g.width != old_g.width || w->g.height != old_g.height;
+	bool geometry_changed =
+	    size_changed || w->g.x != old_g.x || w->g.y != old_g.y;
+	if (!geometry_changed) {
+		return !done;
+	}
+
+	// Damage where the window was
+	if (was_painted) {
+		struct win_geometry new_g = w->g;
+		w->g = old_g;
+		add_damage_from_win(ps, w);
+		w->g = new_g;
+	}
+
+	if (size_changed) {
+		win_on_win_size_change(ps, w);
+		pixman_region32_fini(&w->bounding_shape);
+		pixman_region32_init_rect(&w->bounding_shape, 0, 0, (uint)w->widthb,
+		                          (uint)w->heightb);
+		if (w->state != WSTATE_UNMAPPED && w->state != WSTATE_DESTROYING &&
+		    w->state != WSTATE_UNMAPPING) {
+			// Keep the window pixmap, which the backend stretches to the
+			// animated size; rebuild the shadow and mask for it.
+			win_clear_flags(w, WIN_FLAGS_PIXMAP_STALE);
+			win_process_image_flags(ps, w);
+		}
+	}
+
+	// Damage where the window is now
+	if (was_painted) {
+		add_damage_from_win(ps, w);
+		w->reg_ignore_valid = false;
+	}
+	return !done;
 }
 
 /// Handle non-image flags. This phase might set IMAGES_STALE flags
@@ -692,79 +999,17 @@ void win_process_update_flags(session_t *ps, struct managed_win *w) {
 			add_damage_from_win(ps, w);
 		}
 
-
-
-        // Determine if a window should animate
-		if (win_should_animate(ps, w)) {
-			if (w->pending_g.y < 0 && w->g.y > 0 && abs(w->pending_g.y - w->g.y) >= w->pending_g.height)
-				w->dwm_mask = ANIM_PREV_TAG;
-			else if (w->pending_g.y > 0 && w->g.y < 0 && abs(w->pending_g.y - w->g.y) >= w->pending_g.height)
-				w->dwm_mask = ANIM_NEXT_TAG;
-
-			if (!was_visible || w->dwm_mask) {
-
-				// Set window-open animation
-				init_animation(ps, w);
-				if (!(w->dwm_mask & ANIM_SPECIAL_MINIMIZE)) {
-					w->animation_dest_center_x = w->pending_g.x + w->pending_g.width * 0.5;
-					w->animation_dest_center_y = w->pending_g.y + w->pending_g.height * 0.5;
-					w->animation_dest_w = w->pending_g.width;
-					w->animation_dest_h = w->pending_g.height;
-					w->g.x = (int16_t)round(w->animation_center_x -
-							    w->animation_w * 0.5);
-					w->g.y = (int16_t)round(w->animation_center_y -
-							    w->animation_h * 0.5);
-					w->g.width = (uint16_t)round(w->animation_w);
-					w->g.height = (uint16_t)round(w->animation_h);
-				}
-
-			} else {
-				w->animation_is_tag = ANIM_IN_TAG;
-				w->animation_dest_center_x =
-				    w->pending_g.x + w->pending_g.width * 0.5;
-				w->animation_dest_center_y =
-				    w->pending_g.y + w->pending_g.height * 0.5;
-				w->animation_dest_w = w->pending_g.width;
-				w->animation_dest_h = w->pending_g.height;
-			}
-
-			CLEAR_MASK(w->dwm_mask)
-			w->g.border_width = w->pending_g.border_width;
-			double x_dist = w->animation_dest_center_x - w->animation_center_x;
-			double y_dist = w->animation_dest_center_y - w->animation_center_y;
-			double w_dist = w->animation_dest_w - w->animation_w;
-			double h_dist = w->animation_dest_h - w->animation_h;
-			w->animation_inv_og_distance =
-				1.0 / sqrt(x_dist * x_dist + y_dist * y_dist +
-							w_dist * w_dist + h_dist * h_dist);
-
-			if (isinf(w->animation_inv_og_distance))
-				w->animation_inv_og_distance = 0;
-
-			// We only grab images if w->reg_ignore_valid is true as
-			// there's an ev_shape_notify() event fired quickly on new windows
-			// for e.g. in case of Firefox main menu and ev_shape_notify()
-			// sets the win_set_flags(w, WIN_FLAGS_SIZE_STALE); which
-			// brakes the new image captured and because this same event
-			// also sets w->reg_ignore_valid = false; too we check for it
-			if (w->reg_ignore_valid) {
-				if (w->old_win_image) {
-					ps->backend_data->ops->release_image(ps->backend_data,
-														w->old_win_image);
-					w->old_win_image = NULL;
-				}
-
-				// We only grab
-				if (w->win_image) {
-					w->old_win_image = ps->backend_data->ops->clone_image(
-						ps->backend_data, w->win_image, &w->bounding_shape);
-				}
-			}
-
-		w->animation_progress = 0.0;
+		// Remembered for the close animation, which starts outside the X
+		// critical section, where window rules can't be matched
+		w->animation_allowed = win_should_animate(ps, w);
+		if (w->animation_allowed) {
+			win_update_geometry_animated(ps, w, was_visible);
 		} else {
 			w->g = w->pending_g;
+			win_anim_stop(w);
+			win_release_old_image(ps, w);
 		}
+		w->animation_real_g = w->pending_g;
 
 		// Whether a window is fullscreen changes based on its geometry
 		win_update_is_fullscreen(ps, w);
@@ -1082,9 +1327,10 @@ double win_calc_opacity_target(session_t *ps, const struct managed_win *w) {
 	if (w->state == WSTATE_UNMAPPING || w->state == WSTATE_DESTROYING) {
 		return 0;
 	}
-    if ((w->state == WSTATE_FADING && (w->animation_is_tag & ANIM_FADE))) {
-        return 0;
-    }
+	if (w->tag_faded_out) {
+		// Hidden by a tag switch, with enable-fading-prev-tag
+		return 0;
+	}
 
 	// Try obeying opacity property and window type opacity firstly
 	if (w->has_opacity_prop) {
@@ -1576,17 +1822,16 @@ void win_on_win_size_change(session_t *ps, struct managed_win *w) {
 	w->shadow_height = w->heightb + ps->o.shadow_radius * 2;
 
 	// We don't handle property updates of non-visible windows until they are
-	// mapped.
-	assert(w->state != WSTATE_UNMAPPED && w->state != WSTATE_DESTROYING &&
-	       w->state != WSTATE_UNMAPPING);
+	// mapped. Only the close animation resizes a window that is going away, and
+	// its images are kept as they are until it is gone.
+	assert(w->state != WSTATE_UNMAPPED);
+	if (w->state == WSTATE_DESTROYING || w->state == WSTATE_UNMAPPING) {
+		return;
+	}
 
 	// Invalidate the shadow we built
-	// Do not set flags if window is unmapping and animation is running
-	if (w->state != WSTATE_UNMAPPED && w->state != WSTATE_DESTROYING &&
-	       w->state != WSTATE_UNMAPPING) {
-		win_set_flags(w, WIN_FLAGS_IMAGES_STALE);
-		win_release_mask(ps->backend_data, w);
-	}
+	win_set_flags(w, WIN_FLAGS_IMAGES_STALE);
+	win_release_mask(ps->backend_data, w);
 	ps->pending_updates = true;
 	free_paint(ps, &w->shadow_paint);
 }
@@ -1855,6 +2100,9 @@ struct win *fill_win(session_t *ps, struct win *w) {
 	    .animation_velocity_h = 0.0,             // updated by window geometry changes
 	    .animation_progress = 1.0,               // updated by window geometry changes
 	    .animation_inv_og_distance = NAN,        // updated by window geometry changes
+	    .animation_kind = WIN_ANIM_NONE,
+	    .animation_allowed = false,
+	    .tag_faded_out = false,
 	    .reg_ignore_valid = false,               // set to true when damaged
 	    .flags = WIN_FLAGS_IMAGES_NONE,          // updated by property/attributes/etc
 	                                             // change
@@ -1998,6 +2246,7 @@ struct win *fill_win(session_t *ps, struct win *w) {
 	    .height = g->height,
 	    .border_width = g->border_width,
 	};
+	new->animation_real_g = new->pending_g;
 
 	free(g);
 
@@ -2458,11 +2707,8 @@ static void unmap_win_finish(session_t *ps, struct managed_win *w) {
 	}
 
 	// Force animation to completed position
-	w->animation_velocity_x = 0;
-	w->animation_velocity_y = 0;
-	w->animation_velocity_w = 0;
-	w->animation_velocity_h = 0;
-	w->animation_progress = 1.0;
+	win_anim_stop(w);
+	w->tag_faded_out = false;
 
 	free_paint(ps, &w->paint);
 	free_paint(ps, &w->shadow_paint);
@@ -2749,29 +2995,7 @@ void unmap_win_start(session_t *ps, struct managed_win *w) {
 	w->opacity_target_old = fmax(w->opacity_target, w->opacity_target_old);
 	w->opacity_target = win_calc_opacity_target(ps, w);
 
-    if (ps->o.animations && ps->o.animation_for_unmap_window != OPEN_WINDOW_ANIMATION_NONE && ps->o.wintype_option[w->window_type].animation) {
-		w->dwm_mask = ANIM_UNMAP;
-		init_animation(ps, w);
-
-		double x_dist = w->animation_dest_center_x - w->animation_center_x;
-		double y_dist = w->animation_dest_center_y - w->animation_center_y;
-		double w_dist = w->animation_dest_w - w->animation_w;
-		double h_dist = w->animation_dest_h - w->animation_h;
-		w->animation_inv_og_distance =
-			1.0 / sqrt(x_dist * x_dist + y_dist * y_dist +
-						w_dist * w_dist + h_dist * h_dist);
-
-		if (isinf(w->animation_inv_og_distance))
-			w->animation_inv_og_distance = 0;
-
-		w->animation_progress = 0.0;
-
-		if (w->old_win_image) {
-			ps->backend_data->ops->release_image(ps->backend_data,
-												w->old_win_image);
-			w->old_win_image = NULL;
-		}
-    }
+	win_start_close_animation(ps, w);
 
 #ifdef CONFIG_DBUS
 	// Send D-Bus signal
@@ -2900,6 +3124,7 @@ void map_win_start(session_t *ps, struct managed_win *w) {
 	// XXX We need to make sure that win_data is available
 	// iff `state` is MAPPED
 	w->state = WSTATE_MAPPING;
+	w->tag_faded_out = false;
 	w->opacity_target_old = 0;
 	w->opacity_target = win_calc_opacity_target(ps, w);
 
@@ -3162,9 +3387,13 @@ void win_update_is_fullscreen(const session_t *ps, struct managed_win *w) {
 		w->is_fullscreen = true;
 		return;
 	}
-	w->is_fullscreen = w->g.x <= 0 && w->g.y <= 0 &&
-	                   (w->g.x + w->widthb) >= ps->root_width &&
-	                   (w->g.y + w->heightb) >= ps->root_height &&
+	// Use the geometry from the X server: `g` may be an in-between animated
+	// value, which would make a window that opens fullscreen look smaller.
+	const struct win_geometry *g = &w->pending_g;
+	int widthb = g->width + g->border_width * 2;
+	int heightb = g->height + g->border_width * 2;
+	w->is_fullscreen = g->x <= 0 && g->y <= 0 && (g->x + widthb) >= ps->root_width &&
+	                   (g->y + heightb) >= ps->root_height &&
 	                   (!w->bounding_shaped || w->rounded_corners);
 }
 
@@ -3211,5 +3440,5 @@ win_stack_find_next_managed(const session_t *ps, const struct list_node *w) {
 /// Return whether this window is mapped on the X server side
 bool win_is_mapped_in_x(const struct managed_win *w) {
 	return w->state == WSTATE_MAPPING || w->state == WSTATE_FADING ||
-	       w->state == WSTATE_MAPPED || w->state == WSTATE_DESTROYING || (w->flags & WIN_FLAGS_MAPPED);
+	       w->state == WSTATE_MAPPED || (w->flags & WIN_FLAGS_MAPPED);
 }
