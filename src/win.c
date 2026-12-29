@@ -503,14 +503,13 @@ static inline struct anim_rect anim_rect_of(const struct win_geometry *g) {
 static bool win_geometry_is_hidden(const session_t *ps, const struct win_geometry *g) {
 	int right = g->x + g->width + g->border_width * 2;
 	int bottom = g->y + g->height + g->border_width * 2;
-	return right <= 0 || bottom <= 0 || g->x >= ps->root_width ||
-	       g->y >= ps->root_height;
+	return right <= 0 || bottom <= 0 || g->x >= ps->root_width || g->y >= ps->root_height;
 }
 
 /// Center of the monitor that holds the center of `r`, or of the root window
 /// when no monitor does.
-static void anim_monitor_center(const session_t *ps, const struct anim_rect *r,
-                                double *x, double *y) {
+static void
+anim_monitor_center(const session_t *ps, const struct anim_rect *r, double *x, double *y) {
 	for (int i = 0; i < ps->monitors.count; i++) {
 		auto e = pixman_region32_extents(&ps->monitors.regions[i]);
 		if (r->cx >= e->x1 && r->cx < e->x2 && r->cy >= e->y1 && r->cy < e->y2) {
@@ -529,9 +528,9 @@ static void anim_monitor_center(const session_t *ps, const struct anim_rect *r,
 /// `offscreen` is where the window manager keeps the window while it is hidden.
 /// It is given only for tag switches, and makes the slide-in/slide-out family
 /// slide between the screen and that spot.
-static struct anim_rect anim_edge_rect(const session_t *ps, enum open_window_animation anim,
-                                       struct anim_rect ref,
-                                       const struct anim_rect *offscreen) {
+static struct anim_rect
+anim_edge_rect(const session_t *ps, enum open_window_animation anim, struct anim_rect ref,
+               const struct anim_rect *offscreen) {
 	double mon_x, mon_y;
 	anim_monitor_center(ps, &ref, &mon_x, &mon_y);
 	struct anim_rect r = ref;
@@ -631,8 +630,8 @@ static void win_anim_start(struct managed_win *w, enum win_anim_kind kind,
 	double y_dist = to.cy - from.cy;
 	double w_dist = to.w - from.w;
 	double h_dist = to.h - from.h;
-	double dist = sqrt(x_dist * x_dist + y_dist * y_dist + w_dist * w_dist +
-	                   h_dist * h_dist);
+	double dist =
+	    sqrt(x_dist * x_dist + y_dist * y_dist + w_dist * w_dist + h_dist * h_dist);
 	w->animation_inv_og_distance = dist > 0 ? 1.0 / dist : 0;
 	w->animation_elapsed = 0;
 	w->animation_progress = 0.0;
@@ -677,8 +676,8 @@ static void win_tag_fade_in(session_t *ps, struct managed_win *w) {
 /// Pick the animation for a geometry change of a mapped window, and start it.
 ///
 /// `was_visible` is false when the window was just mapped.
-static void win_update_geometry_animated(session_t *ps, struct managed_win *w,
-                                         bool was_visible) {
+static void
+win_update_geometry_animated(session_t *ps, struct managed_win *w, bool was_visible) {
 	bool was_hidden = win_geometry_is_hidden(ps, &w->animation_real_g);
 	bool now_hidden = win_geometry_is_hidden(ps, &w->pending_g);
 	struct anim_rect cur = win_anim_current_rect(w);
@@ -787,9 +786,9 @@ static void win_start_close_animation(session_t *ps, struct managed_win *w) {
 	    ps->o.animation_for_unmap_window == OPEN_WINDOW_ANIMATION_NONE ||
 	    win_geometry_is_hidden(ps, &w->animation_real_g)) {
 		// Nothing to animate, or it is on a tag that is not shown
-		if (win_is_animating(w) && !(w->g.x == w->pending_g.x && w->g.y == w->pending_g.y &&
-		                             w->g.width == w->pending_g.width &&
-		                             w->g.height == w->pending_g.height)) {
+		if (win_is_animating(w) &&
+		    !(w->g.x == w->pending_g.x && w->g.y == w->pending_g.y &&
+		      w->g.width == w->pending_g.width && w->g.height == w->pending_g.height)) {
 			// Closed in the middle of an animation (e.g. while a tag switch
 			// was hiding it): don't leave it frozen on screen while it fades.
 			add_damage_from_win(ps, w);
@@ -800,10 +799,8 @@ static void win_start_close_animation(session_t *ps, struct managed_win *w) {
 		return;
 	}
 	struct anim_rect ref = anim_rect_of(&w->animation_real_g);
-	struct anim_rect to =
-	    anim_edge_rect(ps, ps->o.animation_for_unmap_window, ref, NULL);
-	win_anim_start(w, WIN_ANIM_CLOSE, win_anim_current_rect(w), to,
-	               win_is_animating(w));
+	struct anim_rect to = anim_edge_rect(ps, ps->o.animation_for_unmap_window, ref, NULL);
+	win_anim_start(w, WIN_ANIM_CLOSE, win_anim_current_rect(w), to, win_is_animating(w));
 }
 
 /// Largest integration step of the spring, in seconds. Splitting a frame into
@@ -871,13 +868,12 @@ bool win_step_animation(session_t *ps, struct managed_win *w, double dt) {
 	double w_dist = w->animation_dest_w - w->animation_w;
 	double h_dist = w->animation_dest_h - w->animation_h;
 	// Compare edges, not centers: half the size change moves each edge
-	bool settled =
-	    fabs(x_dist) + fabs(w_dist) * 0.5 < ANIM_DONE_DISTANCE &&
-	    fabs(y_dist) + fabs(h_dist) * 0.5 < ANIM_DONE_DISTANCE &&
-	    fabs(w->animation_velocity_x) < ANIM_DONE_SPEED &&
-	    fabs(w->animation_velocity_y) < ANIM_DONE_SPEED &&
-	    fabs(w->animation_velocity_w) < ANIM_DONE_SPEED &&
-	    fabs(w->animation_velocity_h) < ANIM_DONE_SPEED;
+	bool settled = fabs(x_dist) + fabs(w_dist) * 0.5 < ANIM_DONE_DISTANCE &&
+	               fabs(y_dist) + fabs(h_dist) * 0.5 < ANIM_DONE_DISTANCE &&
+	               fabs(w->animation_velocity_x) < ANIM_DONE_SPEED &&
+	               fabs(w->animation_velocity_y) < ANIM_DONE_SPEED &&
+	               fabs(w->animation_velocity_w) < ANIM_DONE_SPEED &&
+	               fabs(w->animation_velocity_h) < ANIM_DONE_SPEED;
 	if (w->animation_elapsed >= ANIM_MAX_DURATION) {
 		log_debug("Animation of window %#010x (%s) took too long, ending it",
 		          w->base.id, w->name);
@@ -885,9 +881,8 @@ bool win_step_animation(session_t *ps, struct managed_win *w, double dt) {
 	}
 
 	double progress =
-	    1.0 - w->animation_inv_og_distance *
-	              sqrt(x_dist * x_dist + y_dist * y_dist + w_dist * w_dist +
-	                   h_dist * h_dist);
+	    1.0 - w->animation_inv_og_distance * sqrt(x_dist * x_dist + y_dist * y_dist +
+	                                              w_dist * w_dist + h_dist * h_dist);
 	// Without clamping the spring overshoots; the cross-fade of the content
 	// should not go backwards because of that.
 	progress = clamp(progress, w->animation_progress, 0.999);
@@ -922,8 +917,7 @@ bool win_step_animation(session_t *ps, struct managed_win *w, double dt) {
 	}
 
 	bool size_changed = w->g.width != old_g.width || w->g.height != old_g.height;
-	bool geometry_changed =
-	    size_changed || w->g.x != old_g.x || w->g.y != old_g.y;
+	bool geometry_changed = size_changed || w->g.x != old_g.x || w->g.y != old_g.y;
 	if (!geometry_changed) {
 		return !done;
 	}
@@ -2103,9 +2097,9 @@ struct win *fill_win(session_t *ps, struct win *w) {
 	    .animation_kind = WIN_ANIM_NONE,
 	    .animation_allowed = false,
 	    .tag_faded_out = false,
-	    .reg_ignore_valid = false,               // set to true when damaged
-	    .flags = WIN_FLAGS_IMAGES_NONE,          // updated by property/attributes/etc
-	                                             // change
+	    .reg_ignore_valid = false,             // set to true when damaged
+	    .flags = WIN_FLAGS_IMAGES_NONE,        // updated by property/attributes/etc
+	                                           // change
 	    .stale_props = NULL,
 	    .stale_props_capacity = 0,
 
