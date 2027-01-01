@@ -114,7 +114,7 @@ struct sgi_video_sync_thread_args {
 static bool check_sgi_video_sync_extension(Display *dpy, int screen) {
 	const char *glx_ext = glXQueryExtensionsString(dpy, screen);
 	const char *needle = "GLX_SGI_video_sync";
-	char *found = strstr(glx_ext, needle);
+	const char *found = strstr(glx_ext, needle);
 	if (!found) {
 		return false;
 	}
@@ -135,11 +135,12 @@ static void *sgi_video_sync_thread(void *data) {
 	int error_code = 0;
 	GLXContext ctx = NULL;
 	GLXDrawable drawable = None;
-	Window root = DefaultRootWindow(dpy), dummy = None;
+	Window root = None, dummy = None;
 	if (!dpy) {
 		error_code = 1;
 		goto start_failed;
 	}
+	root = DefaultRootWindow(dpy);
 	int screen = DefaultScreen(dpy);
 	int ncfg = 0;
 	GLXFBConfig *cfg_ = glXChooseFBConfig(
