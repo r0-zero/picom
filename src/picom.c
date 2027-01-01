@@ -253,8 +253,10 @@ void schedule_render(session_t *ps, bool triggered_by_vblank);
 enum vblank_callback_action reschedule_render_at_vblank(struct vblank_event *e, void *ud) {
 	auto ps = (session_t *)ud;
 	assert(ps->vblank_scheduler);
-	if (!ps->frame_pacing || !ps->render_queued) {
-		// The render watchdog has already started this render without us
+	if (!ps->frame_pacing || !ps->render_queued || ev_is_active(&ps->draw_timer)) {
+		// The render watchdog has already started this render without us.
+		// After a stall several of these callbacks can be waiting; only
+		// one of them may start the draw timer.
 		return VBLANK_CALLBACK_DONE;
 	}
 
